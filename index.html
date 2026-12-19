@@ -422,4 +422,535 @@ async function processQueueJob(job) {
     const extracted = await callGeminiVision([job.imageDataUrl], prompt);
     job.status = 'ready';
     job.extractedData = extracted;
-    await putIt
+    await putItem('queue', job);
+    showToast(`✅ Receipt from ${extracted.vendor || 'Store'} ready for review!`);
+  } catch (err) {
+    job.status = 'error';
+    job.errorMsg = err.message;
+    await putItem('queue', job);
+    showToast(`❌ Scan failed: ${err.message}`);
+  }
+  updateQueueUI();
+}
+
+async function updateQueueUI() {
+  const items = await getAll('queue');
+  const badge = document.getElementById('queueBtn');
+  const count = document.getElementById('queueCount');
+  if (items.length > 0) {
+    badge.classList.remove('hidden');
+    count.textContent = items.length;
+  } else {
+    badge.classList.add('hidden');
+  }
+
+  const html = items.map(job => {
+    if (job.status === 'processing') {
+      return `<div class="bg-slate-900 border border-amber-500/40 rounded-xl p-3 flex items-center justify-between">
+        <div class="text-xs"><span class="animate-pulse text-amber-400 font-bold">⏳ Extracting items...</span><div class="text-slate-400 mt-0.5">You can keep browsing</div></div>
+      </div>`;
+    }
+    if (job.status === 'error') {
+      return `<div class="bg-slate-900 border border-rose-500/40 rounded-xl p-3 flex items-center justify-between">
+        <div class="text-xs text-rose-300">❌ ${job.errorMsg}</div>
+        <button onclick="deleteQueueJob('${job.id}')" class="text-xs bg-slate-800 px-2 py-1 rounded">Dismiss</button>
+      </div>`;
+    }
+    const d = job.extractedData || {};
+    const estTotal = (d.items || []).reduce((s, i) => s + (parseFloat(i.total) || 0), 0);
+    return `<div class="bg-slate-900 border border-emerald-500/50 rounded-xl p-3 flex items-center justify-between">
+      <div>
+        <div class="font-bold text-sm text-emerald-300">✅ ${d.vendor || 'Unknown Vendor'}</div>
+        <div class="text-xs text-slate-400">${d.date || ''} • ${(d.items || []).length} items • ₹${estTotal.toFixed(2)}</div>
+      </div>
+      <div class="flex gap-2">
+        <button onclick="openQueueReview('${job.id}')" class="bg-emerald-500 text-slate-950 font-bold text-xs px-3 py-1.5 rounded-lg">Review & Save</button>
+        <button onclick="deleteQueueJob('${job.id}')" class="text-slate-400 text-xs px-2">✕</button>
+      </div>
+    </div>`;
+  }).join('');
+
+  document.getElementById('queueList').innerHTML = html || '<p class="text-xs text-slate-500 text-center py-8">No receipts in queue.</p>';
+  document.getElementById('inlineQueuePreview').innerHTML = html;
+}
+
+async function deleteQueueJob(id) {
+  await delItem('queue', id);
+  updateQueueUI();
+}
+
+/* =========================================================
+   5. MANDATORY CONFIRMATION & FULL EDIT/DELETE MODAL
+========================================================= */
+let activeModalState = { mode: 'queue', queueId: null, billId: null, items: [] };
+
+async function openQueueReview(queueId) {
+  const jobs = await getAll('queue');
+  const job = jobs.find(j => j.id === queueId);
+  if (!job) return;
+  const d = job.extractedData;
+
+  activeModalState = {
+    mode: 'queue',
+    queueId,
+    billId: crypto.randomUUID(),
+    items: (d.items || []).map(it => ({ ...it }))
+  };
+
+  document.getElementById('modalTitle').textContent = 'Confirm & Save Receipt';
+  document.getElementById('deleteBillBtn').classList.add('hidden');
+  document.getElementById('editVendor').value = d.vendor || '';
+  document.getElementById('editDate').value = d.date || new Date().toISOString().slice(0, 10);
+  document.getElementById('editReceiptId').value = d.receiptId || '';
+  document.getElementById('editPayment').value = d.paymentMode || 'UPI';
+
+  renderModalItems();
+  checkDuplicateWarning();
+  document.getElementById('billModal').classList.remove('hidden');
+}
+
+async function openEditBill(billId) {
+  const bills = await getAll('bills');
+  const bill = bills.find(b => b.id === billId);
+  if (!bill) return;
+  const allItems = await getAll('lineItems');
+  const billItems = allItems.filter(i => i.billId === billId);
+
+  activeModalState = {
+    mode: 'edit',
+    queueId: null,
+    billId: bill.id,
+    items: billItems.map(i => ({
+      name: i.rawName,
+      category: i.category,
+      qty: i.qty,
+      packSize: i.packSize,
+      packUnit: i.packUnit,
+      rate: i.rate,
+      total: i.total
+    }))
+  };
+
+  document.getElementById('modalTitle').textContent = 'Edit Saved Bill';
+  document.getElementById('deleteBillBtn').classList.remove('hidden');
+  document.getElementById('duplicateBanner').classList.add('hidden');
+  document.getElementById('editVendor').value = bill.vendor;
+  document.getElementById('editDate').value = bill.date;
+  document.getElementById('editReceiptId').value = bill.receiptId || '';
+  document.getElementById('editPayment').value = bill.paymentMode || 'UPI';
+
+  renderModalItems();
+  document.getElementById('billModal').classList.remove('hidden');
+}
+
+function renderModalItems() {
+  const container = document.getElementById('modalItemsContainer');
+  container.innerHTML = activeModalState.items.map((item, idx) => `
+    <div class="bg-slate-950 border border-slate-800 rounded-xl p-2.5 space-y-2 text-xs">
+      <div class="flex gap-1.5">
+        <input value="${(item.name || '').replace(/"/g, '&quot;')}" onchange="updateModalItem(${idx}, 'name', this.value)" placeholder="Item Name" class="flex-1 bg-slate-900 border border-slate-700 rounded px-2 py-1 font-semibold" />
+        <button onclick="removeModalItem(${idx})" class="text-rose-400 px-1.5 font-bold">✕</button>
+      </div>
+      <div class="grid grid-cols-5 gap-1.5">
+        <input type="number" step="any" value="${item.qty || 1}" onchange="updateModalItem(${idx}, 'qty', this.value)" placeholder="Qty" class="bg-slate-900 border border-slate-700 rounded px-1.5 py-1" title="Qty" />
+        <input type="number" step="any" value="${item.packSize || 1}" onchange="updateModalItem(${idx}, 'packSize', this.value)" placeholder="Size" class="bg-slate-900 border border-slate-700 rounded px-1.5 py-1" title="Pack Size" />
+        <select onchange="updateModalItem(${idx}, 'packUnit', this.value)" class="bg-slate-900 border border-slate-700 rounded px-1 py-1">
+          ${['g','kg','ml','L','pc'].map(u => `<option value="${u}" ${item.packUnit===u?'selected':''}>${u}</option>`).join('')}
+        </select>
+        <input type="number" step="any" value="${item.rate || 0}" onchange="updateModalItem(${idx}, 'rate', this.value)" placeholder="Rate" class="bg-slate-900 border border-slate-700 rounded px-1.5 py-1" title="Rate" />
+        <input type="number" step="any" value="${item.total || 0}" onchange="updateModalItem(${idx}, 'total', this.value)" placeholder="Total" class="bg-slate-900 border border-slate-700 rounded px-1.5 py-1 font-bold text-emerald-400" title="Total" />
+      </div>
+      <select onchange="updateModalItem(${idx}, 'category', this.value)" class="w-full bg-slate-900 border border-slate-800 rounded px-2 py-1 text-[11px] text-slate-300">
+        ${['Groceries','Dairy & Bakery','Fruits & Veg','Snacks & Beverages','Household','Personal Care','Dining','Other'].map(c => `<option ${item.category===c?'selected':''}>${c}</option>`).join('')}
+      </select>
+    </div>
+  `).join('');
+  recalcModalTotal();
+}
+
+function updateModalItem(idx, field, val) {
+  const it = activeModalState.items[idx];
+  if (['qty', 'packSize', 'rate', 'total'].includes(field)) {
+    it[field] = parseFloat(val) || 0;
+    if (field === 'qty' || field === 'rate') {
+      it.total = +(it.qty * it.rate).toFixed(2);
+      renderModalItems();
+      return;
+    }
+  } else {
+    it[field] = val;
+  }
+  recalcModalTotal();
+}
+
+function addModalLineItem() {
+  activeModalState.items.push({ name: '', category: 'Groceries', qty: 1, packSize: 1, packUnit: 'pc', rate: 0, total: 0 });
+  renderModalItems();
+}
+
+function removeModalItem(idx) {
+  activeModalState.items.splice(idx, 1);
+  renderModalItems();
+}
+
+function recalcModalTotal() {
+  const sum = activeModalState.items.reduce((s, i) => s + (parseFloat(i.total) || 0), 0);
+  document.getElementById('modalGrandTotal').textContent = `₹${sum.toFixed(2)}`;
+  return sum;
+}
+
+async function checkDuplicateWarning() {
+  const vendor = document.getElementById('editVendor').value.trim().toLowerCase();
+  const date = document.getElementById('editDate').value;
+  const total = recalcModalTotal().toFixed(2);
+  const hash = `${vendor}_${date}_${total}`;
+  const bills = await getAll('bills');
+  const dup = bills.some(b => b.receiptHash === hash && b.id !== activeModalState.billId);
+  document.getElementById('duplicateBanner').classList.toggle('hidden', !dup);
+}
+
+async function saveBillFromModal() {
+  const vendor = document.getElementById('editVendor').value.trim() || 'Unknown Vendor';
+  const date = document.getElementById('editDate').value || new Date().toISOString().slice(0, 10);
+  const receiptId = document.getElementById('editReceiptId').value.trim();
+  const paymentMode = document.getElementById('editPayment').value;
+  const totalAmount = recalcModalTotal();
+  const billId = activeModalState.billId;
+
+  // Delete old line items if editing
+  const existingItems = await getAll('lineItems');
+  for (const old of existingItems.filter(i => i.billId === billId)) {
+    await delItem('lineItems', old.id);
+  }
+
+  // Save updated line items with normalized unit prices
+  for (const it of activeModalState.items) {
+    if (!it.name.trim()) continue;
+    const singlePackPrice = (it.qty > 0) ? (it.total / it.qty) : it.total;
+    const norm = normalizeUnitPrice(singlePackPrice, it.packSize, it.packUnit);
+    await putItem('lineItems', {
+      id: crypto.randomUUID(),
+      billId,
+      date,
+      vendor,
+      rawName: it.name.trim(),
+      canonicalName: canonicalize(it.name),
+      category: it.category || 'Groceries',
+      qty: it.qty || 1,
+      packSize: it.packSize || 1,
+      packUnit: it.packUnit || 'pc',
+      baseUnit: norm.baseUnit,
+      normalizedUnitPrice: norm.unitPrice,
+      rate: it.rate || singlePackPrice,
+      total: it.total || 0
+    });
+  }
+
+  await putItem('bills', {
+    id: billId,
+    receiptId,
+    receiptHash: `${vendor.toLowerCase()}_${date}_${totalAmount.toFixed(2)}`,
+    vendor,
+    date,
+    paymentMode,
+    totalAmount,
+    createdAt: Date.now()
+  });
+
+  if (activeModalState.mode === 'queue' && activeModalState.queueId) {
+    await delItem('queue', activeModalState.queueId);
+    updateQueueUI();
+  }
+
+  closeModal();
+  renderDashboard();
+  showToast('✅ Bill saved & benchmarks updated!');
+}
+
+async function deleteCurrentBill() {
+  if (!confirm('Delete this bill and all its items permanently?')) return;
+  const billId = activeModalState.billId;
+  await delItem('bills', billId);
+  const items = await getAll('lineItems');
+  for (const i of items.filter(x => x.billId === billId)) {
+    await delItem('lineItems', i.id);
+  }
+  closeModal();
+  renderDashboard();
+  showToast('🗑️ Bill deleted');
+}
+
+function closeModal() {
+  document.getElementById('billModal').classList.add('hidden');
+}
+
+/* =========================================================
+   6. EXPENSE DASHBOARD RENDERER
+========================================================= */
+async function renderDashboard() {
+  const bills = await getAll('bills');
+  const lineItems = await getAll('lineItems');
+
+  // Populate Month Filter
+  const months = [...new Set(bills.map(b => b.date.slice(0, 7)))].sort().reverse();
+  const monthSel = document.getElementById('monthFilter');
+  const currentSel = monthSel.value;
+  monthSel.innerHTML = `<option value="ALL">All Time</option>` + months.map(m => `<option value="${m}">${m}</option>`).join('');
+  if (months.includes(currentSel)) monthSel.value = currentSel;
+
+  const selectedMonth = monthSel.value;
+  const query = document.getElementById('billSearch').value.toLowerCase().trim();
+
+  let filteredBills = bills.filter(b => selectedMonth === 'ALL' || b.date.startsWith(selectedMonth));
+  if (query) {
+    const matchingBillIds = new Set(lineItems.filter(i => i.rawName.toLowerCase().includes(query)).map(i => i.billId));
+    filteredBills = filteredBills.filter(b =>
+      b.vendor.toLowerCase().includes(query) ||
+      b.paymentMode.toLowerCase().includes(query) ||
+      matchingBillIds.has(b.id)
+    );
+  }
+  filteredBills.sort((a, b) => b.date.localeCompare(a.date));
+
+  const totalSpend = filteredBills.reduce((s, b) => s + b.totalAmount, 0);
+  document.getElementById('dashTotal').textContent = `₹${totalSpend.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+  // Payment Split
+  const payMap = {};
+  filteredBills.forEach(b => payMap[b.paymentMode] = (payMap[b.paymentMode] || 0) + b.totalAmount);
+  document.getElementById('dashSubStats').innerHTML = Object.entries(payMap)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 2)
+    .map(([mode, amt]) => `<div class="bg-slate-950/60 px-3 py-2 rounded-lg flex justify-between"><span class="text-slate-400">${mode}</span><span class="font-bold">₹${Math.round(amt)}</span></div>`)
+    .join('');
+
+  // Category Breakdown
+  const filteredIds = new Set(filteredBills.map(b => b.id));
+  const catMap = {};
+  lineItems.filter(i => filteredIds.has(i.billId)).forEach(i => catMap[i.category] = (catMap[i.category] || 0) + i.total);
+  document.getElementById('catBreakdown').innerHTML = Object.entries(catMap)
+    .sort((a, b) => b[1] - a[1]).slice(0, 4)
+    .map(([c, amt]) => `<div class="flex justify-between"><span class="truncate text-slate-300">${c}</span><span class="font-semibold">₹${Math.round(amt)}</span></div>`)
+    .join('') || '<span class="text-slate-500">No data</span>';
+
+  // Vendor Breakdown
+  const venMap = {};
+  filteredBills.forEach(b => venMap[b.vendor] = (venMap[b.vendor] || 0) + b.totalAmount);
+  document.getElementById('vendorBreakdown').innerHTML = Object.entries(venMap)
+    .sort((a, b) => b[1] - a[1]).slice(0, 4)
+    .map(([v, amt]) => `<div class="flex justify-between"><span class="truncate text-slate-300">${v}</span><span class="font-semibold">₹${Math.round(amt)}</span></div>`)
+    .join('') || '<span class="text-slate-500">No data</span>';
+
+  // Bills List
+  document.getElementById('billsList').innerHTML = filteredBills.map(b => `
+    <div onclick="openEditBill('${b.id}')" class="cursor-pointer bg-slate-900 hover:bg-slate-800/80 border border-slate-800 rounded-xl p-3.5 flex items-center justify-between transition">
+      <div>
+        <div class="font-bold text-sm">${b.vendor}</div>
+        <div class="text-xs text-slate-400">${b.date} • ${b.paymentMode}</div>
+      </div>
+      <div class="text-right">
+        <div class="font-extrabold text-emerald-400">₹${b.totalAmount.toFixed(2)}</div>
+        <div class="text-[10px] text-slate-500">Tap to edit</div>
+      </div>
+    </div>
+  `).join('') || '<div class="text-center text-xs text-slate-500 py-8">No bills recorded yet. Tap <b>Scan+</b> below to add your first receipt!</div>';
+}
+
+/* =========================================================
+   7. "SHOULD I BUY THIS?" INSTANT PHOTO CHECK
+========================================================= */
+async function handleSingleCheck(e) {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  e.target.value = '';
+  const resDiv = document.getElementById('checkResult');
+  resDiv.innerHTML = `<div class="bg-slate-900 border border-slate-800 rounded-xl p-4 text-center text-sm animate-pulse">🔍 Analyzing price tag & checking your purchase history...</div>`;
+
+  try {
+    const img = await compressImage(file, 1000, 0.75);
+    const extracted = await callGeminiVision([img], `Extract product details from this shelf tag or product photo in strict JSON:
+      { "name": "Product Name", "price": 120.00, "packSize": 500, "packUnit": "g | kg | ml | L | pc" }`);
+
+    const norm = normalizeUnitPrice(extracted.price, extracted.packSize, extracted.packUnit);
+    const canon = canonicalize(extracted.name);
+    const keywords = canon.split(' ').filter(w => w.length > 2);
+
+    const history = await getAll('lineItems');
+    const matches = history.filter(h =>
+      h.baseUnit === norm.baseUnit &&
+      keywords.some(kw => h.canonicalName.includes(kw))
+    );
+
+    let verdictBadge = `<span class="bg-slate-700 text-slate-200 px-3 py-1 rounded-full text-xs font-bold">NO PRIOR HISTORY</span>`;
+    let historyHtml = `<p class="text-xs text-slate-400">First time buying this item. Save your bill after buying to start tracking benchmarks!</p>`;
+
+    if (matches.length > 0) {
+      const sorted = [...matches].sort((a, b) => a.normalizedUnitPrice - b.normalizedUnitPrice);
+      const median = sorted[Math.floor(sorted.length / 2)].normalizedUnitPrice;
+      const ratio = norm.unitPrice / median;
+
+      if (ratio <= 0.95) {
+        verdictBadge = `<span class="bg-emerald-500 text-slate-950 px-3 py-1 rounded-full text-xs font-black">🟢 BUY (CHEAPER)</span>`;
+      } else if (ratio <= 1.05) {
+        verdictBadge = `<span class="bg-amber-400 text-slate-950 px-3 py-1 rounded-full text-xs font-black">🟡 FAIR PRICE</span>`;
+      } else {
+        verdictBadge = `<span class="bg-rose-500 text-white px-3 py-1 rounded-full text-xs font-black">🔴 OVERPRICED</span>`;
+      }
+
+      historyHtml = `
+        <div class="text-xs space-y-1 pt-2 border-t border-slate-800">
+          <div class="text-slate-400">Your Past Purchases (Median: <b>₹${median}/${norm.baseUnit}</b>):</div>
+          ${sorted.slice(0, 3).map(m => `<div class="flex justify-between text-slate-300"><span>${m.vendor} (${m.date})</span><span class="font-semibold">₹${m.normalizedUnitPrice}/${m.baseUnit}</span></div>`).join('')}
+        </div>`;
+    }
+
+    resDiv.innerHTML = `
+      <div class="bg-slate-900 border border-slate-700 rounded-2xl p-4 space-y-3">
+        <div class="flex justify-between items-start gap-2">
+          <div>
+            <h3 class="font-bold text-base">${extracted.name}</h3>
+            <p class="text-xs text-slate-400">Shelf Price: ₹${extracted.price} for ${extracted.packSize}${extracted.packUnit}</p>
+          </div>
+          ${verdictBadge}
+        </div>
+        <div class="bg-slate-950 rounded-xl p-3 flex justify-between items-center">
+          <span class="text-xs text-slate-400">Normalized Rate</span>
+          <span class="text-lg font-extrabold text-emerald-400">₹${norm.unitPrice} / ${norm.baseUnit}</span>
+        </div>
+        ${historyHtml}
+      </div>`;
+  } catch (err) {
+    resDiv.innerHTML = `<div class="bg-rose-950/50 border border-rose-500/40 rounded-xl p-4 text-xs text-rose-200">❌ ${err.message}</div>`;
+  }
+}
+
+/* =========================================================
+   8. SUPERMARKET MULTI-OPTION DECIDER
+========================================================= */
+let deciderOptions = [];
+
+async function handleDeciderPhotos(e) {
+  const files = Array.from(e.target.files || []);
+  if (!files.length) return;
+  e.target.value = '';
+  const out = document.getElementById('deciderResults');
+  out.innerHTML = `<div class="bg-slate-900 border border-slate-800 rounded-xl p-4 text-center text-sm animate-pulse">⚖️ Extracting & ranking all visible shelf options...</div>`;
+
+  try {
+    const imgs = await Promise.all(files.map(f => compressImage(f, 1100, 0.78)));
+    const data = await callGeminiVision(imgs, `Identify ALL distinct product packs/brands and their prices visible in these shelf photos. Return strict JSON:
+      {
+        "options": [
+          {
+            "name": "Brand + Product Name",
+            "price": 150.00,
+            "packSize": 500,
+            "packUnit": "g | kg | ml | L | pc",
+            "proteinGramsPer100g": null
+          }
+        ]
+      }
+      Include proteinGramsPer100g only if nutrition info is visible on pack.`);
+
+    for (const opt of (data.options || [])) {
+      const norm = normalizeUnitPrice(opt.price, opt.packSize, opt.packUnit);
+      deciderOptions.push({ ...opt, ...norm });
+    }
+    renderDecider();
+  } catch (err) {
+    out.innerHTML = `<div class="bg-rose-950/50 border border-rose-500/40 rounded-xl p-4 text-xs text-rose-200">❌ ${err.message}</div>`;
+  }
+}
+
+function renderDecider() {
+  const out = document.getElementById('deciderResults');
+  if (!deciderOptions.length) { out.innerHTML = ''; return; }
+
+  const ranked = [...deciderOptions].sort((a, b) => a.unitPrice - b.unitPrice);
+  out.innerHTML = ranked.map((opt, idx) => `
+    <div class="bg-slate-900 border ${idx === 0 ? 'border-emerald-500' : 'border-slate-800'} rounded-xl p-3.5 flex items-center justify-between">
+      <div>
+        <div class="flex items-center gap-2">
+          ${idx === 0 ? '<span class="bg-emerald-500 text-slate-950 text-[10px] font-black px-2 py-0.5 rounded">🏆 BEST VALUE</span>' : `<span class="text-xs text-slate-500 font-bold">#${idx + 1}</span>`}
+          <span class="font-bold text-sm">${opt.name}</span>
+        </div>
+        <div class="text-xs text-slate-400 mt-1">Pack: ${opt.packSize}${opt.packUnit} @ ₹${opt.price}</div>
+      </div>
+      <div class="text-right">
+        <div class="font-extrabold ${idx === 0 ? 'text-emerald-400' : 'text-slate-200'}">₹${opt.unitPrice}</div>
+        <div class="text-[10px] text-slate-400">per ${opt.baseUnit}</div>
+      </div>
+    </div>
+  `).join('');
+}
+
+function clearDecider() {
+  deciderOptions = [];
+  renderDecider();
+}
+
+/* =========================================================
+   9. SETTINGS, BACKUP & NAVIGATION
+========================================================= */
+function saveSettings() {
+  localStorage.setItem('gemini_api_key', document.getElementById('apiKeyInput').value.trim());
+  localStorage.setItem('gemini_model', document.getElementById('modelSelect').value);
+  showToast('✅ Settings saved locally!');
+}
+
+async function exportBackup() {
+  const payload = {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    bills: await getAll('bills'),
+    lineItems: await getAll('lineItems')
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `smartspend-backup-${new Date().toISOString().slice(0,10)}.json`;
+  a.click();
+}
+
+async function importBackup(e) {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    for (const b of (data.bills || [])) await putItem('bills', b);
+    for (const l of (data.lineItems || [])) await putItem('lineItems', l);
+    renderDashboard();
+    showToast(`✅ Restored ${(data.bills || []).length} bills!`);
+  } catch {
+    showToast('❌ Invalid backup JSON file');
+  }
+}
+
+function switchTab(tab) {
+  document.querySelectorAll('main > section').forEach(s => s.classList.add('hidden'));
+  document.getElementById(`view-${tab}`).classList.remove('hidden');
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.replace('text-emerald-400', 'text-slate-400'));
+  const activeNav = document.getElementById(`nav-${tab}`);
+  if (activeNav) activeNav.classList.replace('text-slate-400', 'text-emerald-400');
+}
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => t.classList.add('hidden'), 3200);
+}
+
+// Initialize App
+(async function boot() {
+  await initDB();
+  document.getElementById('apiKeyInput').value = localStorage.getItem('gemini_api_key') || '';
+  document.getElementById('modelSelect').value = localStorage.getItem('gemini_model') || 'gemini-3.1-flash-lite';
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+  renderDashboard();
+  updateQueueUI();
+})();
+</script>
+</body>
+</html>
